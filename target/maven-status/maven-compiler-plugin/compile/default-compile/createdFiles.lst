@@ -1,0 +1,13 @@
+com\proctor\candidate\FocusMonitor$1.class
+com\proctor\Protocol.class
+com\proctor\web\ProctorWebServer$StaticFileHandler.class
+com\proctor\interviewer\InterviewerDashboard$ClientHandler.class
+com\proctor\candidate\MotionDetector.class
+com\proctor\interviewer\InterviewerDashboard.class
+com\proctor\candidate\CandidateApp.class
+com\proctor\candidate\FocusMonitor$FocusViolationListener.class
+com\proctor\candidate\MotionDetector$ViolationListener.class
+com\proctor\candidate\AlertClient.class
+com\proctor\web\ProctorWebServer$StatusHandler.class
+com\proctor\web\ProctorWebServer.class
+com\proctor\candidate\FocusMonitor.class
