@@ -58,7 +58,7 @@ JavaCV/OpenCV natives for webcam access.
 ## Modern Web Meeting Application (Frontend)
 
 The project includes a **modern web meeting application** frontend inspired by Google Meet and Zoom, featuring real-time video feeds, AI proctoring HUD, an in-call code assessment editor, chat, and interviewer controls.
-![Login Screenshot](<images/Login Screenshot2026-09-15-160341.png>)
+![alt text](<images/Login Screenshot 2026-09-15 160341.png>)
 
 ### Quick Start (Zero-Setup Browser Launch)
 Simply open the web frontend directly in any modern browser:
