@@ -53,11 +53,13 @@ mvn clean package
 
 This produces `target/ai-interview-proctor.jar`, a runnable fat jar containing
 JavaCV/OpenCV natives for webcam access.
+
 ![AI Proctor Screenshot](images/Screenshot2026-09-14-14214635.png)
 
 ## Modern Web Meeting Application (Frontend)
 
 The project includes a **modern web meeting application** frontend inspired by Google Meet and Zoom, featuring real-time video feeds, AI proctoring HUD, an in-call code assessment editor, chat, and interviewer controls.
+
 ![alt text](<images/Login Screenshot 2026-09-15 160341.png>)
 
 ### Quick Start (Zero-Setup Browser Launch)
@@ -89,6 +91,8 @@ java -cp target/ai-interview-proctor.jar com.proctor.interviewer.InterviewerDash
 
 This launches both the desktop dashboard on port 5050 and the Web Meeting Frontend at `http://localhost:8080`.
 
+![alt text](<images/Dashboard Screenshot 2026-09-15 160400.png>)
+
 **2. Start the candidate app**, pointing at the interviewer's machine:
 
 ```bash
@@ -97,6 +101,8 @@ java -cp target/ai-interview-proctor.jar com.proctor.candidate.CandidateApp \
 ```
 
 (Use `--host 127.0.0.1` if testing both on the same machine.)
+
+![alt text](<images/Candidate Screenshot 2026-09-15 160747.png>)
 
 The candidate window locks into a maximized, always-on-top, undecorated
 window. It cannot be closed with a normal window-close action.
