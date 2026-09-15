@@ -53,11 +53,12 @@ mvn clean package
 
 This produces `target/ai-interview-proctor.jar`, a runnable fat jar containing
 JavaCV/OpenCV natives for webcam access.
+![AI Proctor Screenshot](images/Screenshot2026-09-14-14214635.png)
 
 ## Modern Web Meeting Application (Frontend)
 
 The project includes a **modern web meeting application** frontend inspired by Google Meet and Zoom, featuring real-time video feeds, AI proctoring HUD, an in-call code assessment editor, chat, and interviewer controls.
-![AI Proctor Screenshot](images/Screenshot2026-09-14-14214635.png)
+![AI Proctor Screenshot](<images/Screenshot 2026-09-15 160341.png>)
 
 ### Quick Start (Zero-Setup Browser Launch)
 Simply open the web frontend directly in any modern browser:
