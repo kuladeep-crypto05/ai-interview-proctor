@@ -1,6 +1,5 @@
 target/
 .vscode/
-src/
 .env
 *.properties
 *.json
