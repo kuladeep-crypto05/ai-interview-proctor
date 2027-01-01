@@ -67,7 +67,7 @@ JavaCV/OpenCV natives for webcam access.
 
 ![AI Proctor Screenshot](images/Interface.png)
 =======
-<img width="1395" height="1026" alt="" src="https://github.com/user-attachments/assets/3602b5b6-0ce4-474b-9921-45bce8dbba0a" />
+<img width="1395" height="1026" src="https://github.com/user-attachments/assets/3602b5b6-0ce4-474b-9921-45bce8dbba0a" />
 
 ## Modern Web Meeting Application (Frontend)
 
