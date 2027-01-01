@@ -66,8 +66,7 @@ This produces `target/ai-interview-proctor.jar`, a runnable fat jar containing
 JavaCV/OpenCV natives for webcam access.
 
 ![AI Proctor Screenshot](images/Interface.png)
-=======
-<img width="1395" height="1026" src="https://github.com/user-attachments/assets/3602b5b6-0ce4-474b-9921-45bce8dbba0a" />
+
 
 ## Modern Web Meeting Application (Frontend)
 
@@ -94,10 +93,6 @@ java -cp target/ai-interview-proctor.jar com.proctor.web.ProctorWebServer --port
 ```
 Then visit: `http://localhost:8080`
 
-<img width="1077" height="876" alt="" src="https://github.com/user-attachments/assets/97c8e138-e111-4f83-a012-3713fcb2f7a7" />
-
----
-
 ## Run Desktop & Proctoring Stack
 
 **1. Start the interviewer dashboard first** (runs the TCP socket server + embedded web UI):
@@ -109,8 +104,6 @@ java -cp target/ai-interview-proctor.jar com.proctor.interviewer.InterviewerDash
 This launches both the desktop dashboard on port 5050 and the Web Meeting Frontend at `http://localhost:8080`.
 
 ![alt text](<images/Dashboard.png>)
-<img width="1917" height="926" alt="" src="https://github.com/user-attachments/assets/533f671f-c055-4730-ae64-17479879e73e" />
-
 
 **2. Start the candidate app**, pointing at the interviewer's machine:
 
@@ -122,7 +115,6 @@ java -cp target/ai-interview-proctor.jar com.proctor.candidate.CandidateApp \
 (Use `--host 127.0.0.1` if testing both on the same machine.)
 
 ![alt text](<images/Candidate.png>)
-<img width="1917" height="1023" alt="" src="https://github.com/user-attachments/assets/ca08deb9-6070-48a4-b52d-a606431d428d" />
 
 
 The candidate window locks into a maximized, always-on-top, undecorated
