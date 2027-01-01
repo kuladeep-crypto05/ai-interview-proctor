@@ -11,6 +11,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Embedded HTTP server for the AI Interview Proctor web meeting application.
@@ -55,9 +60,11 @@ public class ProctorWebServer {
         System.out.println("=================================================");
     }
 
-    public synchronized void start() {
+        public synchronized void start() {
         try {
             server = HttpServer.create(new InetSocketAddress(port), 0);
+            server.createContext("/api/rooms", new RoomHandler());   // <-- ADD THIS
+            server.createContext("/api/signal", new SignalHandler()); // <-- ADD THIS
             server.createContext("/api/status", new StatusHandler());
             server.createContext("/", new StaticFileHandler(webRootDir));
             server.setExecutor(Executors.newCachedThreadPool());
@@ -134,6 +141,140 @@ public class ProctorWebServer {
             if (filename.endsWith(".png")) return "image/png";
             if (filename.endsWith(".jpg") || filename.endsWith(".jpeg")) return "image/jpeg";
             return "text/plain; charset=UTF-8";
+        }
+    }
+        // --- Helper to extract JSON strings ---
+    private static String extractJsonString(String json, String key) {
+        String search = "\"" + key + "\":\"";
+        int idx = json.indexOf(search);
+        if (idx != -1) {
+            int end = json.indexOf("\"", idx + search.length());
+            if (end != -1) return json.substring(idx + search.length(), end).trim();
+        }
+        return "";
+    }
+
+    // --- Endpoint to create and verify live active rooms ---
+    private static class RoomHandler implements HttpHandler {
+        private static final Set<String> activeRooms = ConcurrentHashMap.newKeySet();
+
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+            exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+
+            if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
+                exchange.sendResponseHeaders(204, -1);
+                return;
+            }
+
+            if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                String roomCode = extractJsonString(body, "roomCode");
+                String action = extractJsonString(body, "action");
+
+                if (!roomCode.isEmpty()) {
+                    if ("close".equalsIgnoreCase(action)) {
+                        activeRooms.remove(roomCode);
+                    } else {
+                        activeRooms.add(roomCode);
+                    }
+                }
+                byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, resp.length);
+                try (OutputStream os = exchange.getResponseBody()) { os.write(resp); }
+                return;
+            }
+
+            if ("GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                String query = exchange.getRequestURI().getQuery();
+                String code = "";
+                if (query != null) {
+                    for (String param : query.split("&")) {
+                        String[] pair = param.split("=");
+                        if (pair.length == 2 && "code".equalsIgnoreCase(pair[0])) {
+                            code = pair[1].trim();
+                        }
+                    }
+                }
+
+                boolean isActive = !code.isEmpty() && activeRooms.contains(code);
+                String respJson = "{\"active\":" + isActive + ",\"roomCode\":\"" + code + "\"}";
+                byte[] resp = respJson.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, resp.length);
+                try (OutputStream os = exchange.getResponseBody()) { os.write(resp); }
+            }
+        }
+    }
+
+    // --- Endpoint to exchange WebRTC and Admit signals between laptops ---
+    private static class SignalHandler implements HttpHandler {
+        private static final Map<String, List<RoomMessage>> roomSignals = new ConcurrentHashMap<>();
+        private record RoomMessage(long timestamp, String payload) {}
+
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
+            exchange.getResponseHeaders().set("Content-Type", "application/json; charset=UTF-8");
+
+            if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
+                exchange.sendResponseHeaders(204, -1);
+                return;
+            }
+
+            if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                String roomCode = extractJsonString(body, "roomCode");
+                if (!roomCode.isEmpty()) {
+                    roomSignals.computeIfAbsent(roomCode, k -> new CopyOnWriteArrayList<>())
+                               .add(new RoomMessage(System.currentTimeMillis(), body));
+                    List<RoomMessage> list = roomSignals.get(roomCode);
+                    if (list.size() > 100) list.remove(0);
+                }
+                byte[] resp = "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, resp.length);
+                try (OutputStream os = exchange.getResponseBody()) { os.write(resp); }
+                return;
+            }
+
+            if ("GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                String query = exchange.getRequestURI().getQuery();
+                String room = "";
+                long since = 0;
+                if (query != null) {
+                    for (String param : query.split("&")) {
+                        String[] pair = param.split("=");
+                        if (pair.length == 2) {
+                            if ("room".equalsIgnoreCase(pair[0])) room = pair[1].trim();
+                            if ("since".equalsIgnoreCase(pair[0])) {
+                                try { since = Long.parseLong(pair[1]); } catch (NumberFormatException ignored) {}
+                            }
+                        }
+                    }
+                }
+
+                List<RoomMessage> list = roomSignals.get(room);
+                StringBuilder json = new StringBuilder("[");
+                if (list != null) {
+                    boolean first = true;
+                    for (RoomMessage m : list) {
+                        if (m.timestamp > since) {
+                            if (!first) json.append(",");
+                            json.append(m.payload);
+                            first = false;
+                        }
+                    }
+                }
+                json.append("]");
+
+                byte[] resp = json.toString().getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, resp.length);
+                try (OutputStream os = exchange.getResponseBody()) { os.write(resp); }
+            }
         }
     }
 }

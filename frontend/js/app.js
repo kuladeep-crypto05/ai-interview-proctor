@@ -49,6 +49,8 @@
     // Peer Connection & Waiting State
     peerJoined: false,
     peerName: 'Candidate',
+    candidateLeftStatus: null,
+    lastPeerName: '',
     broadcastChannel: null,
     // Face Presence Detection State
     faceDetected: true,
@@ -155,9 +157,11 @@
     interviewerTile: document.getElementById('interviewerTile'),
     presentationTile: document.getElementById('presentationTile'),
     candidateVideo: document.getElementById('candidateVideo'),
+    interviewerVideo: document.getElementById('interviewerVideo'),
     screenVideo: document.getElementById('screenVideo'),
     hudCanvas: document.getElementById('hudOverlay'),
     candidateAvatar: document.getElementById('candidateAvatar'),
+    interviewerAvatar: document.getElementById('interviewerAvatar'),
     candidateAvatarText: document.getElementById('candidateAvatarText'),
     interviewerAvatarText: document.getElementById('interviewerAvatarText'),
     candidateMicBadge: document.getElementById('candidateMicBadge'),
@@ -365,15 +369,80 @@
   setInterval(updateTimer, 1000);
 
   // --- WebRTC Peer-to-Peer & Dual Signaling Engine ---
-  const RTC_CONFIG = {
+    const RTC_CONFIG = {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' }
+      {
+        urls: 'turn:openrelay.metered.ca:80',
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      },
+      {
+        urls: 'turn:openrelay.metered.ca:443',
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      },
+      {
+        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      }
     ]
   };
 
   let iceCandidatesQueue = [];
+  let initMediaPromise = null;
+  let mqttClient = null;
+  let currentMqttTopic = null;
+
+    function connectMqtt(roomCode, onConnected) {
+    const normalized = String(roomCode || '').trim();
+    if (!normalized) return;
+
+    const topic = 'proctormeet/room/' + normalized;
+
+    if (mqttClient && mqttClient.connected) {
+      if (currentMqttTopic !== topic) {
+        if (currentMqttTopic) mqttClient.unsubscribe(currentMqttTopic);
+        currentMqttTopic = topic;
+        mqttClient.subscribe(currentMqttTopic, { qos: 0 }, () => {
+          if (onConnected) onConnected();
+        });
+      } else {
+        if (onConnected) onConnected();
+      }
+      return;
+    }
+
+    if (!window.mqtt) {
+      console.warn('MQTT library not loaded yet');
+      return;
+    }
+
+    const clientId = 'pm_' + Math.random().toString(16).substring(2, 10);
+    mqttClient = window.mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
+      clientId: clientId,
+      clean: true,
+      connectTimeout: 5000,
+      reconnectPeriod: 2500
+    });
+
+    mqttClient.on('connect', () => {
+      console.log('✔ Connected to Netlify Cloud Signaling Broker');
+      currentMqttTopic = topic;
+      mqttClient.subscribe(currentMqttTopic, { qos: 0 }, () => {
+        if (onConnected) onConnected();
+      });
+    });
+
+    mqttClient.on('message', (t, message) => {
+      try {
+        const data = JSON.parse(message.toString());
+        handleIncomingRoomMessage(data);
+      } catch (e) {}
+    });
+  }
 
   function sendRoomSignal(payload) {
     const roomCode = String(payload.roomCode || state.currentRoomCode || '').trim();
@@ -384,15 +453,15 @@
       timestamp: Date.now(),
       _nonce: Math.random().toString(36).substring(2, 9)
     };
-    // Channel 1: BroadcastChannel
+
+    try { if (state.broadcastChannel) state.broadcastChannel.postMessage(data); } catch (e) {}
+    try { localStorage.setItem('pm_signaling_' + roomCode, JSON.stringify(data)); } catch (e) {}
+
+    // Cloud Signaling to other laptops across Netlify
     try {
-      if (state.broadcastChannel) {
-        state.broadcastChannel.postMessage(data);
+      if (mqttClient && mqttClient.connected) {
+        mqttClient.publish('proctormeet/room/' + roomCode, JSON.stringify(data), { qos: 0 });
       }
-    } catch (e) {}
-    // Channel 2: Storage event fallback for cross-window / tab reliability
-    try {
-      localStorage.setItem('pm_signaling_' + roomCode, JSON.stringify(data));
     } catch (e) {}
   }
 
@@ -407,25 +476,11 @@
 
     try {
       state.broadcastChannel = new BroadcastChannel('proctormeet_room_' + normalizedCode);
-      state.broadcastChannel.onmessage = (event) => {
-        handleIncomingRoomMessage(event.data);
-      };
-    } catch (e) {
-      console.warn('BroadcastChannel error, falling back to storage listener:', e);
-    }
+      state.broadcastChannel.onmessage = (event) => handleIncomingRoomMessage(event.data);
+    } catch (e) {}
 
-    // Storage event listener fallback (register once or safely update)
-    if (!window._pmStorageBound) {
-      window._pmStorageBound = true;
-      window.addEventListener('storage', (e) => {
-        if (e.key && e.key.startsWith('pm_signaling_') && e.newValue) {
-          try {
-            const data = JSON.parse(e.newValue);
-            handleIncomingRoomMessage(data);
-          } catch (err) {}
-        }
-      });
-    }
+    // Connect to Netlify cloud broker for this room
+    connectMqtt(normalizedCode);
   }
 
   const seenSignalNonces = new Set();
@@ -443,10 +498,48 @@
       }
     }
 
+        // 1. Host evaluates if the meeting is ACTUALLY STARTED AND LIVE
+    if (msg.type === 'ROOM_CHECK') {
+      const isMeetingStarted = (
+        (state.role === 'interviewer' || state.role === 'dual') &&
+        state.view === 'meeting' &&
+        !state.isTerminated &&
+        String(msg.roomCode) === String(state.currentRoomCode)
+      );
+
+      if (isMeetingStarted) {
+        // Host is actively in the meeting! Send active: true
+        sendRoomSignal({
+          type: 'ROOM_PONG',
+          roomCode: state.currentRoomCode,
+          active: true,
+          hostName: state.currentUser ? state.currentUser.name : 'Technical Interviewer'
+        });
+      } else if (String(msg.roomCode) === String(state.currentRoomCode)) {
+        // Host is only in lobby or meeting ended! Send active: false
+        sendRoomSignal({
+          type: 'ROOM_PONG',
+          roomCode: state.currentRoomCode,
+          active: false,
+          reason: 'Interviewer has not started hosting the meeting yet.'
+        });
+      }
+      return;
+    }
+
+    // 2. Candidate receives ROOM_PONG and checks active status
+    if (msg.type === 'ROOM_PONG') {
+      if (window._onRoomVerified && String(msg.roomCode) === String(window._pendingRoomVerifyCode)) {
+        window._onRoomVerified(msg.active, msg.hostName, msg.reason);
+        window._onRoomVerified = null;
+      }
+      return;
+    }
+
+    // Standard filter for ongoing meeting signals
     const myRoom = String(state.currentRoomCode || '').trim();
     const msgRoom = String(msg.roomCode || '').trim();
     if (msgRoom && myRoom && msgRoom !== myRoom) return;
-
     switch (msg.type) {
       case 'JOIN_REQUEST':
         handleJoinRequestReceived(msg);
@@ -467,11 +560,22 @@
       case 'WEBRTC_OFFER':
         handleWebRTCOffer(msg.sdp);
         break;
+      case 'WEBRTC_RENEG_OFFER':
+        handleWebRTCRenegOffer(msg.sdp);
+        break;
       case 'WEBRTC_ANSWER':
         handleWebRTCAnswer(msg.sdp);
         break;
       case 'WEBRTC_ICE':
         handleWebRTCIce(msg.candidate);
+        break;
+      case 'SCREEN_SHARE_STATE':
+        handleRemoteScreenShareState(msg);
+        break;
+      case 'REQUEST_WEBRTC_RESTART':
+        if (state.role === 'candidate' && state.view === 'meeting' && state.peerJoined && !state.isTerminated) {
+          startWebRTCOffer();
+        }
         break;
       case 'PEER_JOINED':
       case 'ANNOUNCE':
@@ -500,8 +604,37 @@
           addAlertToFeed(msg.violationType, msg.detail, 'severity-high');
           addChatMessage('AI Proctor Sentinel', `⚠️ Flagged [${msg.violationType}]: ${msg.detail}`, true);
           if (state.violations >= CONFIG.VIOLATION_THRESHOLD) {
-            addChatMessage('System', '🔴 Session terminated: Candidate exceeded maximum violation threshold (3/3).', true);
+            handleCandidateLeft(msg.reason || 'Candidate exceeded maximum violation threshold (3/3).', true);
           }
+        }
+        break;
+      case 'PROCTOR_HUD':
+        if (
+          (state.role === 'interviewer' || state.role === 'dual') &&
+          state.view === 'meeting' &&
+          state.peerJoined &&
+          !state.isTerminated
+        ) {
+          state.faceDetected = !!msg.faceDetected;
+          state.cameraObstructed = !!msg.cameraObstructed;
+          state.detectedFaceBox = msg.faceBox || null;
+          state.faceAbsentStartTime = (typeof msg.absentRemainingMs === 'number')
+            ? Date.now() - (CONFIG.FACE_ABSENCE_GRACE_MS - msg.absentRemainingMs)
+            : 0;
+          state.cameraCoverStartTime = (typeof msg.coverRemainingMs === 'number')
+            ? Date.now() - (CONFIG.CAMERA_COVER_GRACE_MS - msg.coverRemainingMs)
+            : 0;
+          updateHostProctorChip();
+        }
+        break;
+      case 'CAM_STATE':
+        if (msg.role === 'candidate' && (state.role === 'interviewer' || state.role === 'dual')) {
+          if (elements.candidateAvatar) elements.candidateAvatar.style.display = msg.cameraOff ? 'flex' : 'none';
+          if (elements.candidateVideo) elements.candidateVideo.style.opacity = msg.cameraOff ? '0' : '1';
+          if (msg.cameraOff) state.detectedFaceBox = null;
+        } else if (msg.role === 'interviewer' && state.role === 'candidate') {
+          if (elements.interviewerAvatar) elements.interviewerAvatar.style.display = msg.cameraOff ? 'flex' : 'none';
+          if (elements.interviewerVideo) elements.interviewerVideo.style.opacity = msg.cameraOff ? '0' : '1';
         }
         break;
       case 'INTERVIEWER_WARN':
@@ -510,19 +643,33 @@
           showWarningBanner(`⚠️ INTERVIEWER WARNING: ${msg.message}`);
         }
         break;
-            case 'REMOTE_TERMINATE':
+      case 'CANDIDATE_LEFT':
+        if (state.role === 'interviewer' || state.role === 'dual') {
+          handleCandidateLeft(msg.reason || 'The candidate has left the meeting.', !!msg.isViolationTermination);
+        }
+        break;
+      case 'REMOTE_TERMINATE':
         if (state.role === 'candidate') {
-          triggerSessionTermination(msg.reason || 'Session terminated remotely by the interviewer.', true);
+          triggerSessionTermination(msg.reason || 'The interviewer has concluded this interview session.', true);
+        }
+        break;
+      case 'MEETING_ENDED':
+        if (state.role === 'candidate') {
+          triggerSessionTermination(msg.reason || 'The interviewer has concluded this interview session.', true);
+        } else if (state.role === 'interviewer' || state.role === 'dual') {
+          handleCandidateLeft(msg.reason || 'The candidate has ended the interview session.', !!msg.isViolationTermination);
         }
         break;
     }
   }
 
-  function createPeerConnection() {
+  function createPeerConnection(preserveIceQueue = false) {
     if (state.peerConnection) {
       try { state.peerConnection.close(); } catch (e) {}
     }
-    iceCandidatesQueue = [];
+    if (!preserveIceQueue) {
+      iceCandidatesQueue = [];
+    }
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
     state.peerConnection = pc;
@@ -534,6 +681,17 @@
           pc.addTrack(track, state.stream);
         } catch (e) {
           console.warn('Failed to add track to WebRTC:', e);
+        }
+      });
+    }
+
+    // Re-attach active screen share track if sharing
+    if (state.screenSharing && state.screenStream) {
+      state.screenStream.getVideoTracks().forEach((track) => {
+        if (track.readyState === 'live') {
+          try {
+            state.screenSender = pc.addTrack(track, state.screenStream);
+          } catch (e) {}
         }
       });
     }
@@ -576,23 +734,109 @@
         setupAudioVisualizer(remoteStream);
       }
 
-      // Remote Video Feed on Interviewer stage
-      if (event.track.kind === 'video' && state.role === 'interviewer') {
-        if (elements.candidateVideo) {
-          elements.candidateVideo.srcObject = remoteStream;
+      // Remote Video Feed (camera vs screen share)
+      if (event.track.kind === 'video') {
+        const incomingStream = event.streams && event.streams[0];
+        const camEl = state.role === 'interviewer' ? elements.candidateVideo : elements.interviewerVideo;
+        const existingCamTrack = camEl && camEl.srcObject && camEl.srcObject.getVideoTracks
+          ? camEl.srcObject.getVideoTracks()[0]
+          : null;
+        const isScreenTrack = (
+          (state.remoteScreenTrackId && event.track.id === state.remoteScreenTrackId) ||
+          (state.remoteScreenStreamId && incomingStream && incomingStream.id === state.remoteScreenStreamId) ||
+          (existingCamTrack && existingCamTrack.id !== event.track.id && existingCamTrack.readyState === 'live')
+        );
+
+        if (isScreenTrack) {
+          attachRemoteScreenTrack(event.track);
+          event.track.onended = () => {
+            if (state.remoteScreenSharing) {
+              clearRemoteScreenShare();
+            }
+          };
+        } else if (state.role === 'interviewer' && elements.candidateVideo) {
+          const videoStream = new MediaStream([event.track]);
+          elements.candidateVideo.srcObject = videoStream;
+          elements.candidateVideo.muted = true; // Required by browsers for reliable video playback
+          elements.candidateVideo.playsInline = true;
+          elements.candidateVideo.autoplay = true;
           elements.candidateVideo.style.display = 'block';
           elements.candidateVideo.style.opacity = '1';
-          elements.candidateVideo.play().catch(() => {});
+
+          const revealVideo = () => {
+            if (elements.candidateVideo && elements.candidateVideo.videoWidth > 0 && elements.candidateAvatar) {
+              elements.candidateAvatar.style.display = 'none';
+            }
+          };
+          const tryPlay = () => {
+            if (!elements.candidateVideo) return;
+            elements.candidateVideo.play().then(revealVideo).catch(() => {});
+          };
+
+          elements.candidateVideo.onloadedmetadata = tryPlay;
+          elements.candidateVideo.oncanplay = tryPlay;
+          elements.candidateVideo.onloadeddata = revealVideo;
+          elements.candidateVideo.onplaying = revealVideo;
+          event.track.onunmute = tryPlay;
+          tryPlay();
+          if (elements.candidateVideo.readyState >= 2) revealVideo();
+          startComputerVisionAnalysis();
+        } else if (state.role === 'candidate' && elements.interviewerVideo) {
+          const videoStream = new MediaStream([event.track]);
+          elements.interviewerVideo.srcObject = videoStream;
+          elements.interviewerVideo.muted = true;
+          elements.interviewerVideo.playsInline = true;
+          elements.interviewerVideo.autoplay = true;
+          elements.interviewerVideo.style.display = 'block';
+          elements.interviewerVideo.style.opacity = '1';
+
+          const revealHostVideo = () => {
+            if (elements.interviewerVideo && elements.interviewerVideo.videoWidth > 0 && elements.interviewerAvatar) {
+              elements.interviewerAvatar.style.display = 'none';
+            }
+          };
+          const tryPlayHost = () => {
+            if (!elements.interviewerVideo) return;
+            elements.interviewerVideo.play().then(revealHostVideo).catch(() => {});
+          };
+
+          elements.interviewerVideo.onloadedmetadata = tryPlayHost;
+          elements.interviewerVideo.oncanplay = tryPlayHost;
+          elements.interviewerVideo.onloadeddata = revealHostVideo;
+          elements.interviewerVideo.onplaying = revealHostVideo;
+          event.track.onunmute = tryPlayHost;
+          tryPlayHost();
+          if (elements.interviewerVideo.readyState >= 2) revealHostVideo();
         }
-        if (elements.candidateAvatar) {
-          elements.candidateAvatar.style.display = 'none';
-        }
-        startComputerVisionAnalysis();
       }
     };
 
     pc.onconnectionstatechange = () => {
       console.log('WebRTC Connection State:', pc.connectionState);
+      if (state.peerConnection !== pc) return;
+      if (pc.connectionState === 'connected') {
+        state.rtcRestartAttempts = 0;
+        return;
+      }
+      if (
+        (state.role === 'interviewer' || state.role === 'dual') &&
+        state.view === 'meeting' &&
+        state.peerJoined &&
+        !state.isTerminated &&
+        pc.connectionState === 'failed'
+      ) {
+        const now = Date.now();
+        state.rtcRestartAttempts = state.rtcRestartAttempts || 0;
+        if (state.rtcRestartAttempts < 3 && now - (state.lastRtcRestartAt || 0) > 4000) {
+          state.rtcRestartAttempts++;
+          state.lastRtcRestartAt = now;
+          console.warn('WebRTC connection failed; requesting reconnect attempt', state.rtcRestartAttempts);
+          sendRoomSignal({
+            type: 'REQUEST_WEBRTC_RESTART',
+            roomCode: state.currentRoomCode
+          });
+        }
+      }
     };
 
     return pc;
@@ -602,13 +846,21 @@
   async function startWebRTCOffer() {
     try {
       console.log('Candidate generating WebRTC Offer...');
-      // Wait briefly if camera/mic stream is still resolving permissions
+      // Wait for camera/mic initialization so real video tracks are included in the offer
       if (!state.stream) {
-        for (let i = 0; i < 15 && !state.stream; i++) {
-          await new Promise(r => setTimeout(r, 100));
+        if (initMediaPromise) {
+          await Promise.race([
+            initMediaPromise.catch(() => {}),
+            new Promise(r => setTimeout(r, 8000))
+          ]);
+        } else {
+          for (let i = 0; i < 30 && !state.stream; i++) {
+            await new Promise(r => setTimeout(r, 150));
+          }
         }
       }
-      const pc = createPeerConnection();
+      if (state.view !== 'meeting' || state.isTerminated || !state.peerJoined) return;
+      const pc = createPeerConnection(false);
       const offer = await pc.createOffer({
         offerToReceiveAudio: true,
         offerToReceiveVideo: true
@@ -628,7 +880,7 @@
   async function handleWebRTCOffer(sdp) {
     try {
       console.log('Interviewer handling WebRTC Offer & generating Answer...');
-      const pc = createPeerConnection();
+      const pc = createPeerConnection(true);
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
 
       // Flush any ICE candidates received early
@@ -649,11 +901,45 @@
     }
   }
 
+  // --- Renegotiate on existing PeerConnection (e.g., Screen Share) ---
+  async function sendScreenRenegOffer() {
+    try {
+      const pc = state.peerConnection;
+      if (!pc || pc.signalingState !== 'stable') return;
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      sendRoomSignal({
+        type: 'WEBRTC_RENEG_OFFER',
+        sdp: pc.localDescription,
+        roomCode: state.currentRoomCode
+      });
+    } catch (e) {
+      console.warn('Screen share renegotiation error:', e);
+    }
+  }
+
+  async function handleWebRTCRenegOffer(sdp) {
+    try {
+      const pc = state.peerConnection;
+      if (!pc) return;
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      sendRoomSignal({
+        type: 'WEBRTC_ANSWER',
+        sdp: pc.localDescription,
+        roomCode: state.currentRoomCode
+      });
+    } catch (e) {
+      console.warn('Handle screen share renegotiation error:', e);
+    }
+  }
+
   // --- Candidate receives Answer ---
   async function handleWebRTCAnswer(sdp) {
     try {
       console.log('Candidate received WebRTC Answer.');
-      if (state.peerConnection) {
+      if (state.peerConnection && state.peerConnection.signalingState === 'have-local-offer') {
         await state.peerConnection.setRemoteDescription(new RTCSessionDescription(sdp));
         // Flush any ICE candidates received early
         while (iceCandidatesQueue.length > 0) {
@@ -822,7 +1108,9 @@
   }
 
   // --- Media & Camera Management ---
-  async function initUserMedia() {
+  function initUserMedia() {
+    if (initMediaPromise) return initMediaPromise;
+    initMediaPromise = (async () => {
     try {
       SoundFX.resume();
       let stream = null;
@@ -865,6 +1153,7 @@
 
       // Attach tracks to WebRTC peer connection if already created
       if (state.peerConnection) {
+        let addedNewTrack = false;
         stream.getTracks().forEach((track) => {
           try {
             const senders = state.peerConnection.getSenders();
@@ -873,9 +1162,13 @@
               sender.replaceTrack(track);
             } else {
               state.peerConnection.addTrack(track, stream);
+              addedNewTrack = true;
             }
           } catch (e) {}
         });
+        if (addedNewTrack && state.role === 'candidate' && state.peerJoined && !state.isTerminated) {
+          setTimeout(() => startWebRTCOffer(), 100);
+        }
       }
 
       if (elements.candidateVideo && stream.getVideoTracks().length > 0) {
@@ -893,7 +1186,11 @@
       console.warn('Camera/Mic permission not granted or device unavailable. Starting simulated feed:', err);
       startSimulatedCamera();
       startComputerVisionAnalysis();
+    } finally {
+      initMediaPromise = null;
     }
+    })();
+    return initMediaPromise;
   }
 
   async function initInterviewerMedia() {
@@ -902,20 +1199,84 @@
       let stream = null;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: false,
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
           audio: true
         });
-      } catch (e) {
-        console.warn('Interviewer mic hardware unavailable, creating synthetic track:', e);
-        const silentTrack = createSilentAudioTrack();
-        if (silentTrack) stream = new MediaStream([silentTrack]);
+      } catch (e1) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        } catch (e2) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
+          } catch (e3) {
+            console.warn('Interviewer mic hardware unavailable, creating synthetic track:', e3);
+            const silentTrack = createSilentAudioTrack();
+            if (silentTrack) stream = new MediaStream([silentTrack]);
+          }
+        }
       }
+
+      if (stream && stream.getAudioTracks().length === 0) {
+        const silentTrack = createSilentAudioTrack();
+        if (silentTrack) stream.addTrack(silentTrack);
+      }
+
       state.stream = stream;
+
+      const hasVideo = stream && stream.getVideoTracks().length > 0;
+      if (hasVideo) {
+        state.cameraOff = false;
+        if (elements.btnToggleCam) {
+          elements.btnToggleCam.classList.remove('off');
+          elements.btnToggleCam.setAttribute('data-tooltip', 'Turn Camera Off');
+        }
+        if (elements.interviewerVideo) {
+          elements.interviewerVideo.srcObject = stream;
+          elements.interviewerVideo.muted = true;
+          elements.interviewerVideo.playsInline = true;
+          elements.interviewerVideo.autoplay = true;
+          elements.interviewerVideo.style.display = 'block';
+          elements.interviewerVideo.style.opacity = '1';
+          elements.interviewerVideo.play().catch(() => {});
+        }
+        if (elements.interviewerAvatar) {
+          elements.interviewerAvatar.style.display = 'none';
+        }
+      } else {
+        state.cameraOff = true;
+        if (elements.btnToggleCam) {
+          elements.btnToggleCam.classList.add('off');
+          elements.btnToggleCam.setAttribute('data-tooltip', 'Turn Camera On');
+        }
+        if (elements.interviewerVideo) {
+          elements.interviewerVideo.style.opacity = '0';
+        }
+        if (elements.interviewerAvatar) {
+          elements.interviewerAvatar.style.display = 'flex';
+        }
+      }
+
+      if (stream && state.peerConnection) {
+        stream.getTracks().forEach((track) => {
+          try {
+            const transceiver = state.peerConnection.getTransceivers().find(t =>
+              (t.sender && t.sender.track && t.sender.track.kind === track.kind) ||
+              (t.receiver && t.receiver.track && t.receiver.track.kind === track.kind)
+            );
+            if (transceiver && transceiver.sender && transceiver.sender.replaceTrack) {
+              transceiver.sender.replaceTrack(track);
+            } else {
+              state.peerConnection.addTrack(track, stream);
+            }
+          } catch (e) {}
+        });
+      }
+
       if (stream && stream.getAudioTracks().length > 0) {
         setupAudioVisualizer(stream);
       }
     } catch (err) {
-      console.warn('Interviewer mic error:', err);
+      console.warn('Interviewer media error:', err);
     }
   }
 
@@ -1060,44 +1421,228 @@
     }
   }
 
+  // --- Screen Share Helpers ---
+  function setPresentationLabel(text) {
+    const labelEl = elements.presentationTile && elements.presentationTile.querySelector('.tile-identity .name');
+    if (labelEl) labelEl.textContent = text;
+  }
+
+  function attachRemoteScreenTrack(track) {
+    state.remoteScreenTrack = track;
+    state.remoteScreenSharing = true;
+    if (elements.presentationTile) elements.presentationTile.style.display = 'flex';
+    if (elements.videoGrid) elements.videoGrid.classList.add('with-presentation');
+    if (elements.screenVideo) {
+      elements.screenVideo.srcObject = new MediaStream([track]);
+      elements.screenVideo.muted = true;
+      elements.screenVideo.playsInline = true;
+      elements.screenVideo.autoplay = true;
+      const tryPlayScreen = () => {
+        if (elements.screenVideo) elements.screenVideo.play().catch(() => {});
+      };
+      elements.screenVideo.onloadedmetadata = tryPlayScreen;
+      elements.screenVideo.oncanplay = tryPlayScreen;
+      track.onunmute = tryPlayScreen;
+      tryPlayScreen();
+    }
+  }
+
+  function clearRemoteScreenShare() {
+    state.remoteScreenSharing = false;
+    state.remoteScreenTrack = null;
+    state.remoteScreenTrackId = null;
+    state.remoteScreenStreamId = null;
+    if (!state.screenSharing) {
+      if (elements.presentationTile) elements.presentationTile.style.display = 'none';
+      if (elements.videoGrid) elements.videoGrid.classList.remove('with-presentation');
+      if (elements.screenVideo) {
+        try { elements.screenVideo.pause(); } catch (e) {}
+        elements.screenVideo.srcObject = null;
+      }
+    }
+  }
+
+  function handleRemoteScreenShareState(msg) {
+    if (msg.sharing) {
+      state.remoteScreenSharing = true;
+      state.remoteScreenTrackId = msg.trackId || null;
+      state.remoteScreenStreamId = msg.streamId || null;
+      const sharerName = msg.name || (msg.role === 'interviewer' ? 'Host' : 'Candidate');
+      setPresentationLabel(`${sharerName}'s Shared Screen`);
+      if (elements.presentationTile) elements.presentationTile.style.display = 'flex';
+      if (elements.videoGrid) elements.videoGrid.classList.add('with-presentation');
+      if (state.remoteScreenTrack) {
+        attachRemoteScreenTrack(state.remoteScreenTrack);
+      }
+      addChatMessage('System', `${sharerName} started screen sharing.`, true);
+    } else {
+      const sharerName = msg.name || (msg.role === 'interviewer' ? 'Host' : 'Candidate');
+      clearRemoteScreenShare();
+      addChatMessage('System', `${sharerName} stopped screen sharing.`, true);
+    }
+  }
+
   // --- Screen Share ---
   async function toggleScreenShare() {
+    const isHost = (state.role === 'interviewer' || state.role === 'dual');
+    const myName = state.currentUser ? state.currentUser.name : (isHost ? 'Host' : 'Candidate');
+
     if (state.screenSharing) {
+      if (state.screenSender && state.peerConnection) {
+        try { state.peerConnection.removeTrack(state.screenSender); } catch (e) {}
+        state.screenSender = null;
+      }
       if (state.screenStream) {
         state.screenStream.getTracks().forEach((track) => track.stop());
+        state.screenStream = null;
       }
       state.screenSharing = false;
       elements.btnToggleScreen.classList.remove('active');
-      elements.presentationTile.style.display = 'none';
-      elements.videoGrid.classList.remove('with-presentation');
-      addChatMessage('System', 'Screen sharing stopped.');
+      if (!state.remoteScreenSharing) {
+        elements.presentationTile.style.display = 'none';
+        elements.videoGrid.classList.remove('with-presentation');
+        if (elements.screenVideo) {
+          try { elements.screenVideo.pause(); } catch (e) {}
+          elements.screenVideo.srcObject = null;
+        }
+      }
+      sendRoomSignal({
+        type: 'SCREEN_SHARE_STATE',
+        sharing: false,
+        role: isHost ? 'interviewer' : 'candidate',
+        name: myName,
+        roomCode: state.currentRoomCode
+      });
+      if (state.peerJoined && state.peerConnection) {
+        sendScreenRenegOffer();
+      }
+      addChatMessage('System', 'Screen sharing stopped.', true);
     } else {
       try {
         const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        const screenTrack = stream.getVideoTracks()[0];
         state.screenStream = stream;
         state.screenSharing = true;
         elements.btnToggleScreen.classList.add('active');
+        setPresentationLabel('Your Shared Screen');
         elements.presentationTile.style.display = 'flex';
         elements.videoGrid.classList.add('with-presentation');
         if (elements.screenVideo) {
           elements.screenVideo.srcObject = stream;
+          elements.screenVideo.muted = true;
+          elements.screenVideo.playsInline = true;
           elements.screenVideo.play().catch(() => {});
         }
 
-        stream.getVideoTracks()[0].onended = () => {
-          if (state.screenSharing) toggleScreenShare();
-        };
+        // Notify peer BEFORE renegotiating so peer recognizes incoming track as screen share
+        sendRoomSignal({
+          type: 'SCREEN_SHARE_STATE',
+          sharing: true,
+          role: isHost ? 'interviewer' : 'candidate',
+          name: myName,
+          streamId: stream.id,
+          trackId: screenTrack ? screenTrack.id : null,
+          roomCode: state.currentRoomCode
+        });
 
-        addChatMessage('System', 'Candidate started screen sharing presentation.');
+        if (state.peerConnection && screenTrack) {
+          try {
+            state.screenSender = state.peerConnection.addTrack(screenTrack, stream);
+            if (state.peerJoined) {
+              setTimeout(() => sendScreenRenegOffer(), 120);
+            }
+          } catch (e) {
+            console.warn('Failed to share screen track over WebRTC:', e);
+          }
+        }
+
+        if (screenTrack) {
+          screenTrack.onended = () => {
+            if (state.screenSharing) toggleScreenShare();
+          };
+        }
+
+        addChatMessage('System', `${isHost ? 'Host' : 'Candidate'} started screen sharing.`, true);
       } catch (err) {
         console.warn('Screen share cancelled or failed:', err);
       }
     }
   }
 
+  function updateHostProctorChip() {
+    if (!elements.candidateProctorChip) return;
+    if (state.cameraObstructed && state.cameraCoverStartTime) {
+      const sec = (Math.max(0, CONFIG.CAMERA_COVER_GRACE_MS - (Date.now() - state.cameraCoverStartTime)) / 1000).toFixed(1);
+      if (elements.candidateTile) elements.candidateTile.classList.add('violation-highlight');
+      elements.candidateProctorChip.className = 'proctor-chip status-violation';
+      elements.candidateProctorChip.innerHTML = `
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+          <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+        </svg>
+        Camera Covered • Strike in ${sec}s
+      `;
+    } else if (!state.faceDetected && state.faceAbsentStartTime) {
+      const sec = (Math.max(0, CONFIG.FACE_ABSENCE_GRACE_MS - (Date.now() - state.faceAbsentStartTime)) / 1000).toFixed(1);
+      if (elements.candidateTile) elements.candidateTile.classList.add('violation-highlight');
+      elements.candidateProctorChip.className = 'proctor-chip status-violation';
+      elements.candidateProctorChip.innerHTML = `
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+          <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+        </svg>
+        No Face In Frame • Strike in ${sec}s
+      `;
+    } else {
+      if (elements.candidateTile) elements.candidateTile.classList.remove('violation-highlight');
+      if (state.violations === 0) {
+        elements.candidateProctorChip.className = 'proctor-chip status-secure';
+        elements.candidateProctorChip.innerHTML = `
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          </svg>
+          Secure • Face In Frame
+        `;
+      } else {
+        elements.candidateProctorChip.className = 'proctor-chip status-violation';
+        elements.candidateProctorChip.innerHTML = `
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+          </svg>
+          ${state.violations} Strike${state.violations > 1 ? 's' : ''} Flagged
+        `;
+      }
+    }
+  }
+
+  let lastProctorHudSentAt = 0;
+  function emitProctorHudState(force = false) {
+    if (state.role !== 'candidate' || state.view !== 'meeting' || !state.peerJoined || state.isTerminated) return;
+    const now = Date.now();
+    if (!force && now - lastProctorHudSentAt < 250) return;
+    lastProctorHudSentAt = now;
+    sendRoomSignal({
+      type: 'PROCTOR_HUD',
+      roomCode: state.currentRoomCode,
+      faceDetected: !!state.faceDetected,
+      cameraObstructed: !!state.cameraObstructed,
+      faceBox: state.detectedFaceBox ? {
+        x: Number(state.detectedFaceBox.x.toFixed(4)),
+        y: Number(state.detectedFaceBox.y.toFixed(4)),
+        width: Number(state.detectedFaceBox.width.toFixed(4)),
+        height: Number(state.detectedFaceBox.height.toFixed(4))
+      } : null,
+      absentRemainingMs: state.faceAbsentStartTime
+        ? Math.max(0, CONFIG.FACE_ABSENCE_GRACE_MS - (now - state.faceAbsentStartTime))
+        : null,
+      coverRemainingMs: state.cameraCoverStartTime
+        ? Math.max(0, CONFIG.CAMERA_COVER_GRACE_MS - (now - state.cameraCoverStartTime))
+        : null
+    });
+  }
+
   // --- Computer Vision & Proctoring Canvas HUD ---
   // --- MediaPipe Face Detection Initialization ---
   function initMediaPipeFaceDetector() {
+    if (state.mediaPipeDetector) return;
     if (window.FaceDetection) {
       try {
         const faceDetection = new window.FaceDetection({
@@ -1105,7 +1650,7 @@
         });
         faceDetection.setOptions({
           model: 'short',
-          minDetectionConfidence: 0.5
+          minDetectionConfidence: 0.45
         });
         faceDetection.onResults((results) => {
           if (results && results.detections) {
@@ -1164,12 +1709,23 @@
       window._cvAnalysisInterval = null;
     }
 
+    let mediaPipeBusy = false;
+
     // Real-time Face & Frame Analysis Loop
     window._cvAnalysisInterval = setInterval(async () => {
-      // PROCTORING GUARD: Active only during an ongoing meeting for the candidate
-      if (state.view !== 'meeting' || state.isTerminated || state.role === 'interviewer') {
+      // HOST VIEW: Keep candidate-synced box & timer intact and update chip countdown
+      if (state.role === 'interviewer' || state.role === 'dual') {
+        if (state.view === 'meeting' && state.peerJoined && !state.isTerminated) {
+          updateHostProctorChip();
+        }
+        return;
+      }
+
+      // PROCTORING GUARD: Active only AFTER host admits candidate into the meeting
+      if (state.view !== 'meeting' || state.isTerminated || !state.peerJoined) {
         state.faceAbsentStartTime = 0;
         state.cameraCoverStartTime = 0;
+        state.cameraObstructed = false;
         state.consecutiveAbsentFrames = 0;
         state.faceDetected = true;
         return;
@@ -1181,6 +1737,7 @@
         state.faceDetected = true;
         state.faceAbsentStartTime = 0;
         state.cameraCoverStartTime = 0;
+        state.cameraObstructed = false;
         state.consecutiveAbsentFrames = 0;
         return;
       }
@@ -1192,18 +1749,22 @@
       // Check 1: Is camera off or manually hidden?
       if (state.cameraOff || state.manualFaceHidden) {
         facePresent = false;
+        state.detectedFaceBox = null;
       } else if (vid && vid.videoWidth > 0 && !vid.paused) {
         let detectorEvaluated = false;
 
         // Detector Method 1: Google MediaPipe BlazeFace (High Precision)
         if (state.mediaPipeDetector) {
-          try {
-            await state.mediaPipeDetector.send({ image: vid });
-            if (state.mediaPipeFaceCount >= 0) {
-              facePresent = (state.mediaPipeFaceCount > 0);
-              detectorEvaluated = true;
-            }
-          } catch (e) {}
+          if (!mediaPipeBusy) {
+            mediaPipeBusy = true;
+            state.mediaPipeDetector.send({ image: vid })
+              .catch(() => {})
+              .finally(() => { mediaPipeBusy = false; });
+          }
+          if (state.mediaPipeFaceCount >= 0) {
+            facePresent = (state.mediaPipeFaceCount > 0);
+            detectorEvaluated = true;
+          }
         }
 
         // Detector Method 2: Native window.FaceDetector (Chrome Shape Detection API)
@@ -1211,6 +1772,17 @@
           try {
             const detectedFaces = await state.faceDetector.detect(vid);
             facePresent = detectedFaces && detectedFaces.length > 0;
+            if (facePresent && detectedFaces[0].boundingBox && vid.videoWidth > 0 && vid.videoHeight > 0) {
+              const fb = detectedFaces[0].boundingBox;
+              state.detectedFaceBox = {
+                x: fb.x / vid.videoWidth,
+                y: fb.y / vid.videoHeight,
+                width: fb.width / vid.videoWidth,
+                height: fb.height / vid.videoHeight
+              };
+            } else {
+              state.detectedFaceBox = null;
+            }
             detectorEvaluated = true;
           } catch (e) {}
         }
@@ -1292,6 +1864,7 @@
 
           if (isCameraObstructed) {
             facePresent = false;
+            state.detectedFaceBox = null;
           } else if (!detectorEvaluated) {
             // Local CV Decision: relaxed thresholds to avoid false negatives
             const skinRatio = centerPixels > 0 ? (skinPixelCount / centerPixels) : 0;
@@ -1304,6 +1877,16 @@
 
             // Require skinRatio >= 5% (was 14% — caused false negatives at arm's-length distance)
             facePresent = (skinRatio >= 0.05 && isSolidCluster && hasFacialTexture && avgBrightness >= 18);
+            if (facePresent) {
+              state.detectedFaceBox = {
+                x: minX / W,
+                y: minY / H,
+                width: Math.max(0.2, clusterWidth / W),
+                height: Math.max(0.25, clusterHeight / H)
+              };
+            } else {
+              state.detectedFaceBox = null;
+            }
           }
         } catch (e) {}
       }
@@ -1321,18 +1904,40 @@
       }
 
       // --- CAMERA COVER STRIKE (separate grace from face absence) ---
+      state.cameraObstructed = isCameraObstructed;
       if (isCameraObstructed) {
         state.faceDetected = false;
+        state.faceAbsentStartTime = 0;
         if (!state.cameraCoverStartTime) {
           state.cameraCoverStartTime = Date.now();
         }
         const coverDuration = Date.now() - state.cameraCoverStartTime;
+        const coverRemaining = Math.max(0, CONFIG.CAMERA_COVER_GRACE_MS - coverDuration);
+        const coverSec = (coverRemaining / 1000).toFixed(1);
+
+        if (elements.candidateTile) {
+          elements.candidateTile.classList.add('violation-highlight');
+        }
+        showWarningBanner(`CAMERA COVERED! Keep webcam unobstructed (Strike in ${coverSec}s).`, false);
+        if (elements.candidateProctorChip) {
+          elements.candidateProctorChip.className = 'proctor-chip status-violation';
+          elements.candidateProctorChip.innerHTML = `
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+            </svg>
+            Camera Covered • Strike in ${coverSec}s
+          `;
+        }
+
         if (coverDuration >= CONFIG.CAMERA_COVER_GRACE_MS) {
           registerViolation('CAMERA_COVERED', 'Webcam feed is blocked or covered! Keep camera unobstructed.');
           state.cameraCoverStartTime = Date.now(); // reset so it doesn't fire every frame
         }
       } else {
         state.cameraCoverStartTime = 0;
+        if (elements.warningBanner && elements.warningText && elements.warningText.textContent.includes('CAMERA COVERED')) {
+          elements.warningBanner.classList.remove('show');
+        }
       }
 
       // --- STRIKE EVALUATION & REAL-TIME WARNING FOR FACE ABSENCE ---
@@ -1374,6 +1979,7 @@
           );
           state.faceAbsentStartTime = Date.now(); // Reset timer so subsequent strikes count if face remains missing
         }
+        emitProctorHudState(true);
       } else if (!isCameraObstructed) {
         // Face is present & centered!
         state.faceDetected = true;
@@ -1408,13 +2014,33 @@
             `;
           }
         }
+        emitProctorHudState();
+      } else {
+        emitProctorHudState(true);
       }
     }, CONFIG.VIDEO_SAMPLE_INTERVAL_MS);
 
-    // Continuous Tech HUD Drawing
+    // Continuous Tech HUD Drawing (ensure only one loop runs)
+    if (window._hudRafId) {
+      cancelAnimationFrame(window._hudRafId);
+      window._hudRafId = null;
+    }
+
+    let smoothBox = null;
     let animPhase = 0;
     function renderHud() {
       if (!hudCtx || !hudCanvas) return;
+
+      // Keep canvas bitmap synced with tile size (handles layout shifts & sidebar toggle)
+      if (elements.candidateTile) {
+        const tw = elements.candidateTile.clientWidth;
+        const th = elements.candidateTile.clientHeight;
+        if (tw > 0 && th > 0 && (hudCanvas.width !== tw || hudCanvas.height !== th)) {
+          hudCanvas.width = tw;
+          hudCanvas.height = th;
+        }
+      }
+
       hudCtx.clearRect(0, 0, hudCanvas.width, hudCanvas.height);
 
       if (state.view === 'meeting' && !state.cameraOff && !state.isTerminated) {
@@ -1425,19 +2051,54 @@
         const isFacePresent = state.faceDetected;
         let boxW = Math.min(260, w * 0.45);
         let boxH = Math.min(300, h * 0.55);
-        let bx = (w - boxW) / 2 + (isFacePresent ? Math.sin(animPhase * 0.5) * 3 : Math.sin(animPhase * 2) * 6);
-        let by = (h - boxH) / 2 + (isFacePresent ? Math.cos(animPhase * 0.6) * 2 : 0);
+        let bx = (w - boxW) / 2;
+        let by = (h - boxH) / 2;
 
-        // If MediaPipe detected a face box, align HUD to real face coordinates
+        // Map detected face box through object-fit: cover + mirrored video transform
+        const vid = elements.candidateVideo;
         if (isFacePresent && state.detectedFaceBox) {
-          bx = (1 - (state.detectedFaceBox.x + state.detectedFaceBox.width)) * w; // Mirrored video
-          by = state.detectedFaceBox.y * h;
-          boxW = Math.max(120, state.detectedFaceBox.width * w);
-          boxH = Math.max(140, state.detectedFaceBox.height * h);
+          const fb = state.detectedFaceBox;
+          let targetX, targetY, targetW, targetH;
+
+          if (vid && vid.videoWidth > 0 && vid.videoHeight > 0 && w > 0 && h > 0) {
+            const scale = Math.max(w / vid.videoWidth, h / vid.videoHeight);
+            const dw = vid.videoWidth * scale;
+            const dh = vid.videoHeight * scale;
+            const ox = (w - dw) / 2;
+            const oy = (h - dh) / 2;
+
+            const rawX = ox + fb.x * dw;
+            targetW = Math.max(100, fb.width * dw);
+            targetH = Math.max(120, fb.height * dh);
+            targetY = oy + fb.y * dh;
+            targetX = w - (rawX + targetW); // Mirror to match scaleX(-1)
+          } else {
+            targetW = Math.max(100, fb.width * w);
+            targetH = Math.max(120, fb.height * h);
+            targetX = (1 - (fb.x + fb.width)) * w;
+            targetY = fb.y * h;
+          }
+
+          if (!smoothBox) {
+            smoothBox = { x: targetX, y: targetY, w: targetW, h: targetH };
+          } else {
+            const alpha = 0.25;
+            smoothBox.x += (targetX - smoothBox.x) * alpha;
+            smoothBox.y += (targetY - smoothBox.y) * alpha;
+            smoothBox.w += (targetW - smoothBox.w) * alpha;
+            smoothBox.h += (targetH - smoothBox.h) * alpha;
+          }
+
+          bx = smoothBox.x;
+          by = smoothBox.y;
+          boxW = smoothBox.w;
+          boxH = smoothBox.h;
+        } else {
+          smoothBox = null;
         }
 
         hudCtx.strokeStyle = isFacePresent ? 'rgba(16, 185, 129, 0.9)' : 'rgba(239, 68, 68, 0.95)';
-        hudCtx.lineWidth = isFacePresent ? 2 : 3;
+        hudCtx.lineWidth = isFacePresent ? 2 : 2.5;
 
         // Corner brackets style
         const cornerLen = 22;
@@ -1466,10 +2127,13 @@
         hudCtx.lineTo(bx + boxW, by + boxH - cornerLen);
         hudCtx.stroke();
 
+        const labelX = Math.max(8, bx);
+        const labelY = Math.max(18, by - 8);
+
         if (isFacePresent) {
           // Normal scanline sweep
           const scanY = by + ((Math.sin(animPhase) + 1) / 2) * boxH;
-          hudCtx.strokeStyle = 'rgba(59, 130, 246, 0.5)';
+          hudCtx.strokeStyle = 'rgba(59, 130, 246, 0.45)';
           hudCtx.lineWidth = 1.5;
           hudCtx.beginPath();
           hudCtx.moveTo(bx + 4, scanY);
@@ -1479,19 +2143,25 @@
           // HUD Tag
           hudCtx.fillStyle = 'rgba(16, 185, 129, 0.95)';
           hudCtx.font = '600 11px Inter, sans-serif';
-          hudCtx.fillText('FACE LOCKED • SENTINEL SECURE', bx, by - 8);
+          hudCtx.fillText('FACE LOCKED', labelX, labelY);
         } else {
-          // Warning state: red alert banner with countdown
-          const remainingGrace = state.faceAbsentStartTime
-            ? Math.max(0, CONFIG.FACE_ABSENCE_GRACE_MS - (Date.now() - state.faceAbsentStartTime))
-            : CONFIG.FACE_ABSENCE_GRACE_MS;
-          const sec = (remainingGrace / 1000).toFixed(1);
+          // Live countdown matching whichever timer is actually active
+          let statusLabel;
+          if (state.cameraObstructed && state.cameraCoverStartTime) {
+            const coverRemaining = Math.max(0, CONFIG.CAMERA_COVER_GRACE_MS - (Date.now() - state.cameraCoverStartTime));
+            statusLabel = `CAMERA COVERED • STRIKE IN ${(coverRemaining / 1000).toFixed(1)}s`;
+          } else if (state.faceAbsentStartTime) {
+            const absentRemaining = Math.max(0, CONFIG.FACE_ABSENCE_GRACE_MS - (Date.now() - state.faceAbsentStartTime));
+            statusLabel = `NO FACE DETECTED • STRIKE IN ${(absentRemaining / 1000).toFixed(1)}s`;
+          } else {
+            statusLabel = 'NO FACE DETECTED • CHECKING...';
+          }
 
           hudCtx.fillStyle = 'rgba(239, 68, 68, 0.95)';
           hudCtx.font = '700 12px Inter, sans-serif';
-          hudCtx.fillText(`⚠️ NO FACE DETECTED • STRIKE IN ${sec}s`, bx - 20, by - 10);
+          hudCtx.fillText(statusLabel, labelX, labelY);
 
-          // Red pulse crosshair
+          // Red crosshair
           hudCtx.strokeStyle = 'rgba(239, 68, 68, 0.45)';
           hudCtx.lineWidth = 2;
           hudCtx.beginPath();
@@ -1502,15 +2172,15 @@
           hudCtx.stroke();
         }
       }
-      requestAnimationFrame(renderHud);
+      window._hudRafId = requestAnimationFrame(renderHud);
     }
-    renderHud();
+    window._hudRafId = requestAnimationFrame(renderHud);
   }
 
   // --- In-Browser AI Proctoring Violations ---
   function registerViolation(type, detail) {
-    // ONLY register violations for candidates during an active meeting!
-    if (state.view !== 'meeting' || state.isTerminated || state.role === 'interviewer') {
+    // ONLY register violations for candidates AFTER host admits them into an active meeting!
+    if (state.view !== 'meeting' || state.isTerminated || !state.peerJoined || state.role === 'interviewer') {
       return;
     }
 
@@ -1559,7 +2229,14 @@
 
     // Check Threshold for Termination
     if (state.violations >= CONFIG.VIOLATION_THRESHOLD) {
-      triggerSessionTermination('Maximum violation threshold (3/3) exceeded. Security integrity compromised.');
+      const termReason = 'Maximum violation threshold (3/3) exceeded. Security integrity compromised.';
+      sendRoomSignal({
+        type: 'CANDIDATE_LEFT',
+        reason: termReason,
+        isViolationTermination: true,
+        roomCode: state.currentRoomCode
+      });
+      triggerSessionTermination(termReason);
     }
   }
 
@@ -1676,6 +2353,11 @@
     }
 
     // Stop streams
+    if (state.peerConnection) {
+      try { state.peerConnection.close(); } catch (e) {}
+      state.peerConnection = null;
+    }
+    state.remoteStream = null;
     if (state.stream) {
       state.stream.getTracks().forEach((track) => track.stop());
     }
@@ -1691,8 +2373,8 @@
   function setupProctorEventWatchers() {
     // 1. Tab visibility change (Alt-Tab, switching tabs)
     document.addEventListener('visibilitychange', () => {
-      // ONLY active during an active ongoing meeting for candidate
-      if (state.view !== 'meeting' || state.isTerminated || state.role === 'interviewer') return;
+      // ONLY active after host admits candidate into an active meeting
+      if (state.view !== 'meeting' || state.isTerminated || !state.peerJoined || state.role === 'interviewer') return;
       if (document.hidden) {
         registerViolation('TAB_SWITCH', 'Candidate switched away from assessment browser tab.');
       }
@@ -1700,15 +2382,15 @@
 
     // 2. Window blur (clicking another app or multi-monitor focus loss)
     window.addEventListener('blur', () => {
-      // ONLY active during an active ongoing meeting for candidate
-      if (state.view !== 'meeting' || state.isTerminated || state.role === 'interviewer') return;
+      // ONLY active after host admits candidate into an active meeting
+      if (state.view !== 'meeting' || state.isTerminated || !state.peerJoined || state.role === 'interviewer') return;
       registerViolation('FOCUS_LOST', 'Window focus lost. Another application was selected.');
     });
 
     // 3. Screen resize / Split screen attempt
     window.addEventListener('resize', () => {
-      // ONLY active during an active ongoing meeting for candidate
-      if (state.view !== 'meeting' || state.isTerminated || state.role === 'interviewer') return;
+      // ONLY active after host admits candidate into an active meeting
+      if (state.view !== 'meeting' || state.isTerminated || !state.peerJoined || state.role === 'interviewer') return;
       if (window.innerWidth < 800) {
         registerViolation('SPLIT_SCREEN_SUSPECTED', 'Assessment window resized to split-screen dimensions.');
       }
@@ -1728,20 +2410,81 @@
       elements.candidateMicBadge.className = `mic-indicator ${state.micMuted ? 'muted' : 'active'}`;
     });
 
-    // Camera Toggle
-    elements.btnToggleCam.addEventListener('click', () => {
-      state.cameraOff = !state.cameraOff;
+    // Camera Toggle (supports both Candidate and Host independently; host gets no strikes)
+    elements.btnToggleCam.addEventListener('click', async () => {
+      const isHost = (state.role === 'interviewer' || state.role === 'dual');
+      const targetVideo = isHost ? elements.interviewerVideo : elements.candidateVideo;
+      const targetAvatar = isHost ? elements.interviewerAvatar : elements.candidateAvatar;
+
+      const turningOn = state.cameraOff;
+
+      // If turning camera on and no video track exists yet (e.g., host started audio-only), request camera
+      if (turningOn && (!state.stream || state.stream.getVideoTracks().length === 0)) {
+        try {
+          const camStream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
+            audio: false
+          });
+          const videoTrack = camStream.getVideoTracks()[0];
+          if (videoTrack) {
+            if (!state.stream) state.stream = new MediaStream();
+            state.stream.addTrack(videoTrack);
+            if (targetVideo) {
+              targetVideo.srcObject = state.stream;
+              targetVideo.muted = true;
+              targetVideo.playsInline = true;
+              targetVideo.autoplay = true;
+              targetVideo.style.display = 'block';
+              targetVideo.play().catch(() => {});
+            }
+            if (state.peerConnection) {
+              const transceiver = state.peerConnection.getTransceivers().find(t =>
+                (t.sender && t.sender.track && t.sender.track.kind === 'video') ||
+                (t.receiver && t.receiver.track && t.receiver.track.kind === 'video')
+              );
+              if (transceiver && transceiver.sender && transceiver.sender.replaceTrack) {
+                const wasRecvOnly = (transceiver.direction === 'recvonly');
+                await transceiver.sender.replaceTrack(videoTrack);
+                if (wasRecvOnly) {
+                  transceiver.direction = 'sendrecv';
+                  if (isHost && state.peerJoined && !state.isTerminated) {
+                    sendRoomSignal({
+                      type: 'REQUEST_WEBRTC_RESTART',
+                      roomCode: state.currentRoomCode
+                    });
+                  }
+                }
+              } else {
+                state.peerConnection.addTrack(videoTrack, state.stream);
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('Could not enable camera:', err);
+          return;
+        }
+      }
+
+      state.cameraOff = !turningOn;
       if (state.stream) {
         state.stream.getVideoTracks().forEach((t) => (t.enabled = !state.cameraOff));
       }
       elements.btnToggleCam.classList.toggle('off', state.cameraOff);
       elements.btnToggleCam.setAttribute('data-tooltip', state.cameraOff ? 'Turn Camera On' : 'Turn Camera Off');
-      if (elements.candidateAvatar) {
-        elements.candidateAvatar.style.display = state.cameraOff ? 'flex' : 'none';
+      if (targetAvatar) {
+        targetAvatar.style.display = state.cameraOff ? 'flex' : 'none';
       }
-      if (elements.candidateVideo) {
-        elements.candidateVideo.style.opacity = state.cameraOff ? '0' : '1';
+      if (targetVideo) {
+        targetVideo.style.opacity = state.cameraOff ? '0' : '1';
+        if (!state.cameraOff) targetVideo.play().catch(() => {});
       }
+
+      sendRoomSignal({
+        type: 'CAM_STATE',
+        role: isHost ? 'interviewer' : 'candidate',
+        cameraOff: state.cameraOff,
+        roomCode: state.currentRoomCode
+      });
     });
 
     // Screen Share Toggle
@@ -1762,9 +2505,22 @@
       if (elements.endCallModal) elements.endCallModal.classList.remove('show');
     });
 
-    elements.btnConfirmEndCall.addEventListener('click', () => {
+        elements.btnConfirmEndCall.addEventListener('click', () => {
       if (elements.endCallModal) elements.endCallModal.classList.remove('show');
-      triggerSessionTermination('Candidate voluntarily concluded the interview session.');
+
+      const isInterviewer = (state.role === 'interviewer' || state.role === 'dual');
+      const reason = isInterviewer
+        ? 'The interviewer has concluded this interview session.'
+        : 'The candidate has ended the interview session.';
+
+      // Send the end-meeting signal across cloud MQTT to the other laptop!
+      sendRoomSignal({
+        type: 'MEETING_ENDED',
+        reason: reason,
+        roomCode: state.currentRoomCode
+      });
+
+      triggerSessionTermination(reason, isInterviewer);
     });
 
     // Dismiss banner
@@ -2029,11 +2785,132 @@
     }
   }
 
+  // --- Candidate Left / Removed Handler (Interviewer View) ---
+  function handleCandidateLeft(reason, isViolationTermination = false) {
+    if (state.role !== 'interviewer' && state.role !== 'dual') return;
+
+    if (state.view === 'lobby') {
+      if (state.pendingJoinRequest) {
+        state.pendingJoinRequest = null;
+        if (elements.lobbyCandidateWaitingNotice) {
+          elements.lobbyCandidateWaitingNotice.style.display = 'none';
+        }
+      }
+      return;
+    }
+
+    if (state.view !== 'meeting') return;
+    if (!state.peerJoined && !state.pendingJoinRequest) return;
+
+    const leftName = state.peerJoined
+      ? (state.peerName || 'Candidate')
+      : (state.pendingJoinRequest?.name || 'Candidate');
+    const finalReason = reason || (isViolationTermination
+      ? 'Maximum violation threshold (3/3) exceeded.'
+      : 'The candidate has left the meeting.');
+
+    state.peerJoined = false;
+    state.pendingJoinRequest = null;
+    state.lastPeerName = leftName;
+    state.candidateLeftStatus = isViolationTermination ? 'Removed (Violations)' : 'Left Meeting';
+    state.peerName = 'Candidate';
+    state.detectedFaceBox = null;
+    state.faceDetected = true;
+    state.cameraObstructed = false;
+    state.faceAbsentStartTime = 0;
+    state.cameraCoverStartTime = 0;
+
+    // Close WebRTC peer connection & clear remote media immediately
+    if (state.peerConnection) {
+      const oldPc = state.peerConnection;
+      state.peerConnection = null;
+      try { oldPc.close(); } catch (e) {}
+    }
+    iceCandidatesQueue = [];
+    state.remoteStream = null;
+
+    if (elements.candidateVideo) {
+      try { elements.candidateVideo.pause(); } catch (e) {}
+      elements.candidateVideo.srcObject = null;
+      elements.candidateVideo.style.display = 'none';
+    }
+    if (elements.candidateAvatar) {
+      elements.candidateAvatar.style.display = 'flex';
+    }
+    if (elements.peerAudio) {
+      try { elements.peerAudio.pause(); } catch (e) {}
+      elements.peerAudio.srcObject = null;
+    }
+    if (elements.candidateTile) {
+      elements.candidateTile.classList.remove('violation-highlight', 'active-speaker');
+      elements.candidateTile.style.display = 'none';
+    }
+    if (elements.presentationTile) {
+      elements.presentationTile.style.display = 'none';
+    }
+    if (elements.screenVideo) {
+      try { elements.screenVideo.pause(); } catch (e) {}
+      elements.screenVideo.srcObject = null;
+    }
+    state.remoteScreenSharing = false;
+    state.remoteScreenTrack = null;
+    state.remoteScreenTrackId = null;
+    state.remoteScreenStreamId = null;
+    if (elements.candidateNameLabel) {
+      elements.candidateNameLabel.textContent = 'Candidate';
+    }
+    if (elements.videoGrid) {
+      elements.videoGrid.className = 'video-grid solo-host';
+    }
+    if (elements.joinRequestBanner) {
+      elements.joinRequestBanner.style.display = 'none';
+    }
+    if (elements.btnAdmitWaitingCandidate) {
+      elements.btnAdmitWaitingCandidate.style.display = 'none';
+    }
+
+    // Keep a single status bar with the Copy invite link button
+    if (elements.warningBanner) {
+      elements.warningBanner.classList.remove('show');
+    }
+    if (elements.waitingRoomBanner) {
+      elements.waitingRoomBanner.style.display = 'flex';
+    }
+    if (elements.waitingBannerTitle) {
+      elements.waitingBannerTitle.textContent = isViolationTermination
+        ? `🔴 ${leftName} removed from the meeting (Violations Limit Reached)`
+        : `🚪 ${leftName} has left the meeting`;
+    }
+    if (elements.waitingBannerSub) {
+      elements.waitingBannerSub.textContent = `${finalReason} Room #${state.currentRoomCode} remains open.`;
+    }
+    if (elements.timerLabel) {
+      elements.timerLabel.textContent = 'WAITING';
+    }
+
+    SoundFX.playTerminate();
+    addAlertToFeed(
+      isViolationTermination ? 'CANDIDATE_REMOVED' : 'CANDIDATE_LEFT',
+      `${leftName}: ${finalReason}`,
+      'severity-high'
+    );
+    addChatMessage(
+      'System',
+      isViolationTermination
+        ? `🔴 ${leftName} was removed from the meeting: ${finalReason}`
+        : `🚪 ${leftName} has left the meeting. ${finalReason}`,
+      true
+    );
+    updateParticipantsListUI();
+  }
+
   // --- Peer Connected Handler ---
   function handlePeerConnected(peerName, peerRole) {
     if (state.peerJoined) return;
     state.peerJoined = true;
     state.peerName = peerName || (peerRole === 'candidate' ? 'Candidate' : 'Interviewer');
+    state.candidateLeftStatus = null;
+    state.lastPeerName = '';
     state.meetingStartTime = Date.now();
 
     // Hide waiting room banner
@@ -2116,6 +2993,11 @@
             ✓ Admit
           </button>
         `;
+      } else if (state.candidateLeftStatus) {
+        peerName = state.lastPeerName || 'Candidate';
+        peerRole = 'Candidate';
+        peerStatus = state.candidateLeftStatus;
+        peerStatusColor = '#ef4444';
       } else {
         peerName = 'Candidate';
         peerRole = 'Candidate';
@@ -2269,6 +3151,21 @@
       state.isTerminated = false;
       state.lastViolationTime = 0;
       state.peerJoined = false;
+      state.candidateLeftStatus = null;
+      state.lastPeerName = '';
+      state.cameraOff = false;
+      if (elements.btnToggleCam) {
+        elements.btnToggleCam.classList.remove('off');
+        elements.btnToggleCam.setAttribute('data-tooltip', 'Turn Camera Off');
+      }
+      if (elements.interviewerVideo) {
+        try { elements.interviewerVideo.pause(); } catch (e) {}
+        elements.interviewerVideo.srcObject = null;
+        elements.interviewerVideo.style.opacity = '0';
+      }
+      if (elements.interviewerAvatar) {
+        elements.interviewerAvatar.style.display = 'flex';
+      }
 
       // Cleanup signaling channels ONLY when going back to home or auth
       if (viewName !== 'lobby' && state.broadcastChannel) {
@@ -2838,8 +3735,15 @@
       }).catch(() => {});
     });
 
-    // Start Meeting as Host
+        // Start Meeting as Host
     elements.btnStartHosting?.addEventListener('click', () => {
+      // Register this room as active on the server
+      fetch('/api/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'create', roomCode: state.currentRoomCode })
+      }).catch(() => {});
+
       startMeeting(state.currentRoomCode, 'interviewer');
     });
 
@@ -2884,7 +3788,9 @@
       extractAndFillPin(e.target.value);
     });
 
-    // Join Meeting Button
+        // Join Meeting Button with Live Room Verification
+        // Join Meeting Button with Netlify Cloud Verification
+        // Join Meeting Button with Live Host Verification
     elements.btnJoinMeeting?.addEventListener('click', () => {
       let code = elements.pinDigits.map(d => d ? d.value.trim() : '').join('');
       if (code.length < 4 && elements.joinLinkInput) {
@@ -2893,12 +3799,64 @@
         if (match) code = match[1];
       }
 
-      if (code.length === 4) {
-        startMeeting(code, 'candidate');
-      } else {
-        alert('Please enter a valid 4-digit room PIN code (e.g. 4892) or paste an invitation link.');
+      if (code.length !== 4) {
+        alert('Please enter a complete 4-digit room PIN code.');
         elements.pinDigits[0]?.focus();
+        return;
       }
+
+      state.currentRoomCode = code;
+
+      const originalBtnHtml = elements.btnJoinMeeting.innerHTML;
+      elements.btnJoinMeeting.disabled = true;
+      elements.btnJoinMeeting.textContent = 'Verifying Room...';
+
+      let roomVerified = false;
+
+      // If no response at all after 2.5 seconds -> Room does not exist!
+      const verifyTimeout = setTimeout(() => {
+        if (!roomVerified) {
+          elements.btnJoinMeeting.disabled = false;
+          elements.btnJoinMeeting.innerHTML = originalBtnHtml;
+          window._onRoomVerified = null;
+          window._pendingRoomVerifyCode = null;
+
+          alert(`❌ Incorrect Room PIN!\n\nRoom #${code} does not exist or interviewer is offline.\n\nPlease check the 4-digit PIN.`);
+          elements.pinDigits.forEach(d => { if (d) d.value = ''; });
+          elements.pinDigits[0]?.focus();
+        }
+      }, 2500);
+
+      window._pendingRoomVerifyCode = code;
+
+      // Handle the ROOM_PONG response
+      window._onRoomVerified = (isActive, hostName, reason) => {
+        if (roomVerified) return;
+        roomVerified = true;
+        clearTimeout(verifyTimeout);
+        elements.btnJoinMeeting.disabled = false;
+        elements.btnJoinMeeting.innerHTML = originalBtnHtml;
+
+        if (isActive) {
+          // Meeting is ACTUALLY STARTED -> Join as candidate!
+          startMeeting(code, 'candidate');
+        } else {
+          // Meeting exists, but interviewer has NOT started it yet!
+          alert(`⚠️ Meeting Not Started!\n\nRoom #${code} exists, but the interviewer has not started the meeting yet.\n\nPlease ask the interviewer to click "Start Meeting as Host".`);
+          elements.pinDigits[0]?.focus();
+        }
+      };
+
+      // Connect and send ROOM_CHECK ping
+      connectMqtt(code, () => {
+        if (mqttClient && mqttClient.connected) {
+          mqttClient.publish('proctormeet/room/' + code, JSON.stringify({
+            type: 'ROOM_CHECK',
+            roomCode: code,
+            senderSessionId: state.mySessionId
+          }), { qos: 0 });
+        }
+      });
     });
 
     // Auto-detect if there's a host room active (same device / same browser)
@@ -2927,6 +3885,14 @@
     // Exit meeting to lobby
     elements.btnExitToLobby?.addEventListener('click', () => {
       if (confirm('Leave current proctored meeting room and return to Lobby?')) {
+        if (state.view === 'meeting' && state.role === 'candidate' && !state.isTerminated) {
+          sendRoomSignal({
+            type: 'CANDIDATE_LEFT',
+            reason: 'The candidate left the meeting and returned to the lobby.',
+            isViolationTermination: false,
+            roomCode: state.currentRoomCode
+          });
+        }
         if (state.stream) {
           state.stream.getTracks().forEach((track) => track.stop());
           state.stream = null;
@@ -2944,6 +3910,8 @@
     state.currentRoomCode = roomCode;
     state.role = role || state.currentUser?.role || 'candidate';
     state.peerJoined = false;
+    state.candidateLeftStatus = null;
+    state.lastPeerName = '';
 
     // Retain pendingJoinRequest if candidate joined while host was in lobby
     const existingReq = (state.role === 'interviewer') ? state.pendingJoinRequest : null;
@@ -2962,6 +3930,9 @@
       try { state.peerConnection.close(); } catch (e) {}
       state.peerConnection = null;
     }
+    iceCandidatesQueue = [];
+    state.rtcRestartAttempts = 0;
+    state.lastRtcRestartAt = 0;
 
     // Hide any stale join request banner unless request is active
     if (elements.joinRequestBanner && !existingReq) {
@@ -3174,6 +4145,18 @@
     setupInterviewerControls();
     setupProctorEventWatchers();
     setupUtilities();
+
+    // Notify interviewer if candidate closes or refreshes the tab during a meeting
+    window.addEventListener('beforeunload', () => {
+      if (state.view === 'meeting' && state.role === 'candidate' && !state.isTerminated) {
+        sendRoomSignal({
+          type: 'CANDIDATE_LEFT',
+          reason: 'The candidate left the meeting (browser tab closed or refreshed).',
+          isViolationTermination: false,
+          roomCode: state.currentRoomCode
+        });
+      }
+    });
 
     // Check URL parameters (e.g. ?code=4892)
     const urlParams = new URLSearchParams(window.location.search);

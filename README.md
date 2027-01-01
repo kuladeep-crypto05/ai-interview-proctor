@@ -20,6 +20,31 @@ build your interview process around that distinction.
 Also worth knowing before deploying this: recording someone's webcam and
 monitoring their screen during an interview raises consent and privacy-law
 questions that vary by country/state. Get explicit candidate consent and
+=======
+# Ai-Proctor-Meet[Project Link : https://proctor-meet-7660ba.netlify.app/]
+# AI Interview Live Monitoring Tool (Java)
+
+A desktop proctoring tool for live online interviews. It locks down the candidate's
+window to a fullscreen session, and takes action on indications that the candidate
+is no longer paying attention to their interview — loss of window focus,being resized
+into a split-screen layout, connection of a second monitor, the webcam not seeing
+a face, or the feed freezing for too long. All events are streamed
+live to an interviewer dashboard, and the session automatically-terminates when too
+many violations happen.
+
+## Important,limitations
+
+No software,including this one,can detectly detect "the candidate opened
+ChatGPT". This tool can detect  behavioral proxy signals that are correlated
+with a candidate looking away from the interview screen: losing focus, window
+resizing/snapping,having extra monitors, and webcam presence/motion. The interviewer
+sees this as suspicious activity, not a direct accusation.
+Build your interview process around this distinction.
+
+Another consideration before deploying this: recording someone's webcam and
+monitoring their screen during an interview is a consent and privacy-law
+issue that vary by country/state. Get explicit candidate consent and
+>>>>>>> bf6a9e269144b18238c9314a79781537bc1d27ee
 check local requirements before using this in a real hiring process.
 
 ## Project structure
@@ -54,13 +79,20 @@ mvn clean package
 This produces `target/ai-interview-proctor.jar`, a runnable fat jar containing
 JavaCV/OpenCV natives for webcam access.
 
-![AI Proctor Screenshot](images/Screenshot2026-09-14-14214635.png)
+![AI Proctor Screenshot](images/Interface.png)
+=======
+<img width="1395" height="1026" alt="imagesScreenshot2026-09-14-14214635 png" src="https://github.com/user-attachments/assets/3602b5b6-0ce4-474b-9921-45bce8dbba0a" />
+>>>>>>> bf6a9e269144b18238c9314a79781537bc1d27ee
 
 ## Modern Web Meeting Application (Frontend)
 
 The project includes a **modern web meeting application** frontend inspired by Google Meet and Zoom, featuring real-time video feeds, AI proctoring HUD, an in-call code assessment editor, chat, and interviewer controls.
 
-![alt text](<images/Login Screenshot 2026-09-15 160341.png>)
+
+![alt text](<images/Login.png>)
+=======
+
+>>>>>>> bf6a9e269144b18238c9314a79781537bc1d27ee
 
 ### Quick Start (Zero-Setup Browser Launch)
 Simply open the web frontend directly in any modern browser:
@@ -79,6 +111,10 @@ java -cp target/ai-interview-proctor.jar com.proctor.web.ProctorWebServer --port
 ```
 Then visit: `http://localhost:8080`
 
+=======
+<img width="1077" height="876" alt="imagesLogin Screenshot 2026-09-15 160341 png" src="https://github.com/user-attachments/assets/97c8e138-e111-4f83-a012-3713fcb2f7a7" />
+
+>>>>>>> bf6a9e269144b18238c9314a79781537bc1d27ee
 ---
 
 ## Run Desktop & Proctoring Stack
@@ -91,7 +127,11 @@ java -cp target/ai-interview-proctor.jar com.proctor.interviewer.InterviewerDash
 
 This launches both the desktop dashboard on port 5050 and the Web Meeting Frontend at `http://localhost:8080`.
 
-![alt text](<images/Dashboard Screenshot 2026-09-15 160400.png>)
+![alt text](<images/Dashboard.png>)
+=======
+<img width="1917" height="926" alt="imagesDashboard Screenshot 2026-09-15 160400 png" src="https://github.com/user-attachments/assets/533f671f-c055-4730-ae64-17479879e73e" />
+
+>>>>>>> bf6a9e269144b18238c9314a79781537bc1d27ee
 
 **2. Start the candidate app**, pointing at the interviewer's machine:
 
@@ -102,7 +142,11 @@ java -cp target/ai-interview-proctor.jar com.proctor.candidate.CandidateApp \
 
 (Use `--host 127.0.0.1` if testing both on the same machine.)
 
-![alt text](<images/Candidate Screenshot 2026-09-15 160747.png>)
+![alt text](<images/Candidate.png>)
+=======
+<img width="1917" height="1023" alt="imagesCandidate Screenshot 2026-09-15 160747 png" src="https://github.com/user-attachments/assets/ca08deb9-6070-48a4-b52d-a606431d428d" />
+
+>>>>>>> bf6a9e269144b18238c9314a79781537bc1d27ee
 
 The candidate window locks into a maximized, always-on-top, undecorated
 window. It cannot be closed with a normal window-close action.
@@ -140,3 +184,6 @@ session automatically ends and the interviewer is notified.
   shouldn't request. Focus-loss is *detected and reported*, not physically
   prevented.
 - It does not identify *what* app the candidate switched to.
+=======
+#
+>>>>>>> bf6a9e269144b18238c9314a79781537bc1d27ee
